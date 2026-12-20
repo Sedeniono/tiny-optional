@@ -563,7 +563,10 @@ In other words, the tasks of the 3 functions are:
 * `init_empty_flag()` has 2 tasks: First, it must create an object that is used for the emptiness flag, and second it must set the value of that created emptiness flag so that the optional is seen as empty.
 * `invalidate_empty_flag()` must destroy the emptiness flag that was created by `init_empty_flag()`.
 
-All three functions must be `noexcept`. 
+Optionally, a flag manipulator (for both `tiny::optional_flag_manipulator` and `tiny::optional_inplace`) may also define a fourth function:
+* `static bool equals(PayloadType const & lhs, PayloadType const & rhs)` (recommended `noexcept`): If provided and the optional stores the full payload inplace (i.e. not via a member pointer), `operator==` and `operator!=` between two optionals of the same type call `equals(lhs, rhs)` and `!equals(lhs, rhs)` directly instead of first checking `has_value()` on both operands. This allows the compiler to emit a single direct comparison instead of branching on emptiness. Only provide `equals()` when empty values have a canonical representation that compares equal to itself and never equal to any non-empty value, and when `equals()` matches `*lhs == *rhs` and `!(*lhs != *rhs)` for all non-empty values (for example, do not provide it if the empty state leaves other members uninitialized, has multiple distinct empty representations, or if payload equality is not reflexive such as floating-point `NaN`). Built-in manipulators (`bool`, pointers, integer/enum/pointer sentinels, and `tiny::sentinel_flag_manipulator` for integral/enum/pointer types) provide `equals()` automatically where safe.
+
+All three required functions must be `noexcept`. 
 This is necessary to satisfy the same exception guarantees as `std::optional`. Setting the optional into the empty state should always be possible. 
 If exceptions could be thrown from `init_empty_flag()`, the optional could be left in a weird in-between state. (So, requiring  `noexcept` avoids complications such as [`std::variant::valueless_by_exception`](https://en.cppreference.com/w/cpp/utility/variant/valueless_by_exception).)
 Especially note that the constructor that you usually call in `init_empty_flag()` must therefore not throw exceptions.
