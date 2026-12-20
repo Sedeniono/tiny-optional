@@ -264,6 +264,20 @@ struct sentinel_flag_manipulator
   {
     emptyPayload.~PayloadType();
   }
+
+  template <
+      class Dummy = PayloadType,
+      std::enable_if_t<
+          std::is_same_v<Dummy, PayloadType>
+              && (std::is_integral_v<std::remove_cv_t<Dummy>> || std::is_enum_v<std::remove_cv_t<Dummy>>
+                  || std::is_pointer_v<std::remove_cv_t<Dummy>>)
+              && noexcept(std::declval<Dummy const &>() == std::declval<Dummy const &>()),
+          int> = 0>
+  [[nodiscard]] static bool equals(PayloadType const & lhs, PayloadType const & rhs) noexcept
+  {
+    // NOLINTNEXTLINE(clang-analyzer-core.UndefinedBinaryOperatorResult)
+    return lhs == rhs;
+  }
 };
 
 
@@ -775,6 +789,18 @@ namespace impl
    *   indicates that the optional contains no value, and 'false' if it indicates that some
    *   value is set.
    *
+   * - equals() (optional): When the flag and the payload are the same full object (i.e. via
+   *   InplaceStoredTypeDecomposition), a FlagManipulator may optionally provide
+   *     static bool equals(FlagType const & lhs, FlagType const & rhs)
+   *   to compare two optionals of the same type directly without first branching on has_value().
+   *   Both lhs and rhs may be in either the empty or non-empty state. If provided, it is used for
+   *   both operator== and operator!= (as !equals(lhs, rhs)), so it must agree with optional
+   *   equality/inequality for all combinations of empty and non-empty values (in particular, empty
+   *   equals empty, empty never equals non-empty, and for non-empty values it matches *lhs == *rhs
+   *   and !(*lhs != *rhs)). Do NOT provide equals() if the empty state leaves other parts of the
+   *   payload uninitialized, has multiple distinct empty representations, or if payload equality is
+   *   not reflexive (such as floating-point NaN).
+   *
    * We are using snake_case for the function names since users of the library might need to use
    * the concept (via tiny::optional_flag_manipulator or optional_inplace), and the whole public
    * interface of the library uses snake_case (because std::optional does).
@@ -859,6 +885,29 @@ namespace impl
       // init_empty_flag(). By design, the payload that will be constructed will overlap with the flag memory and
       // assign a value that can never be equal to valueToIndicateEmpty.
       isEmptyFlag.~FlagType();
+    }
+
+    // Direct byte-wise equality for full-object inplace optionals (e.g. bool and pointers).
+    // Excluded for floating-point types (because NaN != NaN and -0.0 == +0.0) and any type without
+    // unique object representations or where init_empty_flag() does not initialize all bytes.
+    // Uses std::memcmp so sentinel bit patterns (such as 0xfe for bool or non-canonical pointers) are
+    // never loaded as typed values.
+    template <
+        class Dummy = FlagType,
+        std::enable_if_t<
+            std::is_same_v<Dummy, FlagType> && sizeof(valueToIndicateEmpty) == sizeof(FlagType)
+                && std::has_unique_object_representations_v<std::remove_cv_t<Dummy>>
+                && (std::is_integral_v<std::remove_cv_t<Dummy>> || std::is_enum_v<std::remove_cv_t<Dummy>>
+                    || std::is_pointer_v<std::remove_cv_t<Dummy>>),
+            int> = 0>
+    [[nodiscard]] static bool equals(FlagType const & lhs, FlagType const & rhs) noexcept
+    {
+      // Regarding the casts: https://stackoverflow.com/q/63325244/3740047
+      return std::memcmp(
+                 const_cast<void *>(static_cast<void volatile const *>(std::addressof(lhs))),
+                 const_cast<void *>(static_cast<void volatile const *>(std::addressof(rhs))),
+                 sizeof(FlagType))
+             == 0;
     }
   };
 
@@ -950,6 +999,23 @@ namespace impl
       // Destroy the object that was previously created in init_empty_flag() (but do not free the
       // associated memory!).
       isEmptyFlag.~FlagType();
+    }
+
+    // Direct equality for full-object inplace optionals with a swallowed sentinel (e.g. integers,
+    // enums, pointers). Excluded for floating-point and user-defined class types whose operator==
+    // may not be reflexive or may have special semantics.
+    template <
+        class Dummy = FlagType,
+        std::enable_if_t<
+            std::is_same_v<Dummy, FlagType>
+                && (std::is_integral_v<std::remove_cv_t<Dummy>> || std::is_enum_v<std::remove_cv_t<Dummy>>
+                    || std::is_pointer_v<std::remove_cv_t<Dummy>>)
+                && noexcept(std::declval<Dummy const &>() == std::declval<Dummy const &>()),
+            int> = 0>
+    [[nodiscard]] static bool equals(FlagType const & lhs, FlagType const & rhs) noexcept
+    {
+      // NOLINTNEXTLINE(clang-analyzer-core.UndefinedBinaryOperatorResult)
+      return lhs == rhs;
     }
   };
 } // namespace impl
@@ -1672,6 +1738,8 @@ namespace impl
   // TinyOptionalImpl
   //====================================================================================
 
+  struct CompareHelper;
+
   // Actual implementation of optional.
   template <class StoredTypeDecomposition, class FlagManipulator>
   class TinyOptionalImpl
@@ -1686,6 +1754,8 @@ namespace impl
 #endif
   {
   private:
+    friend struct CompareHelper;
+
 #ifdef TINY_OPTIONAL_TRIVIAL_SPECIAL_MEMBER_FUNCTIONS
     using Base = StorageBase<StoredTypeDecomposition, FlagManipulator>;
 #else
@@ -2691,21 +2761,71 @@ using optional_aip = optional<PayloadType, sentinelValue>;
 // Comparison operators
 //====================================================================================
 
+namespace impl
+{
+  template <class StoredTypeDecomposition>
+  inline constexpr bool IsFullObjectInplaceDecomposition = false;
+
+  template <class PayloadType>
+  inline constexpr bool IsFullObjectInplaceDecomposition<InplaceStoredTypeDecomposition<PayloadType>> = true;
+
+  template <class FlagManipulator, class FlagType, class = void>
+  inline constexpr bool HasFlagManipulatorEquals = false;
+
+  template <class FlagManipulator, class FlagType>
+  inline constexpr bool HasFlagManipulatorEquals<
+      FlagManipulator,
+      FlagType,
+      std::enable_if_t<std::is_convertible_v<
+          decltype(FlagManipulator::equals(std::declval<FlagType const &>(), std::declval<FlagType const &>())),
+          bool>>>
+      = true;
+
+  struct CompareHelper
+  {
+    template <class D1, class F1, class D2, class F2>
+    [[nodiscard]] static bool Equals(
+        TinyOptionalImpl<D1, F1> const & lhs,
+        TinyOptionalImpl<D2, F2> const & rhs)
+    {
+      if constexpr (
+          std::is_same_v<D1, D2> && std::is_same_v<F1, F2> && IsFullObjectInplaceDecomposition<D1>
+          && HasFlagManipulatorEquals<F1, typename TinyOptionalImpl<D1, F1>::flag_type>) {
+        return static_cast<bool>(F1::equals(lhs.GetIsEmptyFlag(), rhs.GetIsEmptyFlag()));
+      }
+      else {
+        bool const lhsHasValue = lhs.has_value();
+        return lhsHasValue == rhs.has_value() && (!lhsHasValue || *lhs == *rhs);
+      }
+    }
+
+    template <class D1, class F1, class D2, class F2>
+    [[nodiscard]] static bool NotEquals(
+        TinyOptionalImpl<D1, F1> const & lhs,
+        TinyOptionalImpl<D2, F2> const & rhs)
+    {
+      if constexpr (
+          std::is_same_v<D1, D2> && std::is_same_v<F1, F2> && IsFullObjectInplaceDecomposition<D1>
+          && HasFlagManipulatorEquals<F1, typename TinyOptionalImpl<D1, F1>::flag_type>) {
+        return !static_cast<bool>(F1::equals(lhs.GetIsEmptyFlag(), rhs.GetIsEmptyFlag()));
+      }
+      else {
+        bool const lhsHasValue = lhs.has_value();
+        return lhsHasValue != rhs.has_value() || (lhsHasValue && *lhs != *rhs);
+      }
+    }
+  };
+} // namespace impl
+
 // Unfortunately, we need quite a bunch of overloads for the comparison between optionals that are essentially the same.
 // E.g. we need dedicated overloads of tiny::optional and std::optional. The ones for TinyOptionalImpl and std::optional
 // are not sufficient. Without them, a comparison of tiny::optional and std::optional would select the standard operator
 // that compares a std::optional with any value U.
 // I guess, the amount of copy & paste code justifies a macro here.
 // clang-format off
-#define TINY_OPTIONAL_IMPL_COMPARE_BETWEEN_OPTIONALS(Op, code)                                                           \
+#define TINY_OPTIONAL_IMPL_COMPARE_WITH_STD_OPTIONAL(Op, code)                                                           \
   namespace impl                                                                                                         \
   {                                                                                                                      \
-    template <class D1, class F1, class D2, class F2>                                                                    \
-    [[nodiscard]] bool operator Op(TinyOptionalImpl<D1, F1> const & lhs, TinyOptionalImpl<D2, F2> const & rhs)           \
-    {                                                                                                                    \
-      code                                                                                                               \
-    }                                                                                                                    \
-                                                                                                                         \
     template <class D1, class F1, class U>                                                                               \
     [[nodiscard]] bool operator Op(TinyOptionalImpl<D1, F1> const & lhs, std::optional<U> const & rhs)                   \
     {                                                                                                                    \
@@ -2730,13 +2850,33 @@ using optional_aip = optional<PayloadType, sentinelValue>;
   {                                                                                                                      \
     code                                                                                                                 \
   }
+
+#define TINY_OPTIONAL_IMPL_COMPARE_BETWEEN_OPTIONALS(Op, code)                                                           \
+  namespace impl                                                                                                         \
+  {                                                                                                                      \
+    template <class D1, class F1, class D2, class F2>                                                                    \
+    [[nodiscard]] bool operator Op(TinyOptionalImpl<D1, F1> const & lhs, TinyOptionalImpl<D2, F2> const & rhs)           \
+    {                                                                                                                    \
+      code                                                                                                               \
+    }                                                                                                                    \
+  }                                                                                                                      \
+  TINY_OPTIONAL_IMPL_COMPARE_WITH_STD_OPTIONAL(Op, code)
 // clang-format on
 
 //-----------------------
 // operator==
 
+namespace impl
+{
+  template <class D1, class F1, class D2, class F2>
+  [[nodiscard]] bool operator==(TinyOptionalImpl<D1, F1> const & lhs, TinyOptionalImpl<D2, F2> const & rhs)
+  {
+    return CompareHelper::Equals(lhs, rhs);
+  }
+} // namespace impl
+
 // clang-format off
-TINY_OPTIONAL_IMPL_COMPARE_BETWEEN_OPTIONALS(
+TINY_OPTIONAL_IMPL_COMPARE_WITH_STD_OPTIONAL(
   ==, 
   bool const lhsHasValue = lhs.has_value();
   return lhsHasValue == rhs.has_value() && (!lhsHasValue || *lhs == *rhs);
@@ -2780,8 +2920,17 @@ namespace impl
 //-----------------------
 // operator!=
 
+namespace impl
+{
+  template <class D1, class F1, class D2, class F2>
+  [[nodiscard]] bool operator!=(TinyOptionalImpl<D1, F1> const & lhs, TinyOptionalImpl<D2, F2> const & rhs)
+  {
+    return CompareHelper::NotEquals(lhs, rhs);
+  }
+} // namespace impl
+
 // clang-format off
-TINY_OPTIONAL_IMPL_COMPARE_BETWEEN_OPTIONALS(
+TINY_OPTIONAL_IMPL_COMPARE_WITH_STD_OPTIONAL(
   !=, 
   bool const lhsHasValue = lhs.has_value();
   return lhsHasValue != rhs.has_value() || (lhsHasValue && *lhs != *rhs);
